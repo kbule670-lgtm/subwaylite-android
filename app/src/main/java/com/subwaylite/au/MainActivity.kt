@@ -1,54 +1,221 @@
 package com.subwaylite.au
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
+import android.webkit.GeolocationPermissions
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import com.subwaylite.au.data.PreferencesStore
-import com.subwaylite.au.data.RemoteRepository
-import com.subwaylite.au.data.RouteEngine
-import com.subwaylite.au.data.SubwayDatabase
-import com.subwaylite.au.ui.SubwayApp
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewAssetLoader
+import com.subwaylite.au.bridge.AndroidWebBridge
+import com.subwaylite.au.web.ZipAssetPathHandler
 
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
 
-    private val permissionLauncher = registerForActivityResult(
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var zipHandler: ZipAssetPathHandler
+    private var pendingGeoOrigin: String? = null
+    private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+
+    private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
+    ) { result ->
+        val granted = (result[Manifest.permission.ACCESS_FINE_LOCATION] == true) ||
+            (result[Manifest.permission.ACCESS_COARSE_LOCATION] == true)
+        pendingGeoCallback?.invoke(pendingGeoOrigin, granted, false)
+        pendingGeoOrigin = null
+        pendingGeoCallback = null
+    }
 
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
 
-        val db = SubwayDatabase(this)
-        val routeEngine = RouteEngine(db)
-        val remote = RemoteRepository(this)
-        val prefs = PreferencesStore(this)
-        val initialTab = intent?.getStringExtra("target_tab")
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(if (isNight) Color.BLACK else Color.parseColor("#F2F2F7"))
         }
 
-        setContent {
-            SubwayApp(
-                db = db,
-                routeEngine = routeEngine,
-                remote = remote,
-                prefs = prefs,
-                initialTab = initialTab,
-                onRequestLocationPermission = {
-                    permissionLauncher.launch(
-                        arrayOf(
-                            Manifest.permission.ACCESS_FINE_LOCATION,
-                            Manifest.permission.ACCESS_COARSE_LOCATION
-                        )
-                    )
-                }
+        // Apply exact system bar + IME insets so status bar & nav bar never overlap iOS web chrome
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
             )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
+
+        zipHandler = ZipAssetPathHandler(this)
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/web/", zipHandler)
+            .build()
+
+        webView = WebView(this).apply {
+            setBackgroundColor(if (isNight) Color.BLACK else Color.parseColor("#F2F2F7"))
+            overScrollMode = WebView.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                setGeolocationEnabled(true)
+                allowFileAccess = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                textZoom = 100
+                mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                cacheMode = WebSettings.LOAD_DEFAULT
+            }
+
+            addJavascriptInterface(
+                AndroidWebBridge(
+                    context = this@MainActivity,
+                    onThemeChanged = { dark ->
+                        runOnUiThread { applySystemBarTheme(dark) }
+                    },
+                    onClearWebCache = {
+                        runOnUiThread { clearCache(true) }
+                    },
+                    onRequestNotificationPermission = {
+                        runOnUiThread { requestNotifPerm() }
+                    }
+                ),
+                "AndroidBridge"
+            )
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): WebResourceResponse? {
+                    return assetLoader.shouldInterceptRequest(request.url)
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    val uri = request.url
+                    val host = uri.host ?: ""
+                    if (host == "appassets.androidplatform.net") {
+                        return false
+                    }
+                    return try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    val hasFine = ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val hasCoarse = ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.ACCESS_COARSE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+
+                    if (hasFine || hasCoarse) {
+                        callback?.invoke(origin, true, false)
+                    } else {
+                        pendingGeoOrigin = origin
+                        pendingGeoCallback = callback
+                        locationPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        rootContainer.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        setContentView(rootContainer)
+        applySystemBarTheme(isNight)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                webView.evaluateJavascript("window.__androidHandleBack ? window.__androidHandleBack() : false") { res ->
+                    if (res != "true") {
+                        if (webView.canGoBack()) {
+                            webView.goBack()
+                        } else {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                        }
+                    }
+                }
+            }
+        })
+
+        webView.loadUrl("https://appassets.androidplatform.net/web/index.html")
+    }
+
+    private fun applySystemBarTheme(dark: Boolean) {
+        val bg = if (dark) Color.BLACK else Color.parseColor("#F2F2F7")
+        rootContainer.setBackgroundColor(bg)
+        webView.setBackgroundColor(bg)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !dark
+        controller.isAppearanceLightNavigationBars = !dark
+    }
+
+    private fun requestNotifPerm() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        zipHandler.close()
+        webView.destroy()
+        super.onDestroy()
     }
 }

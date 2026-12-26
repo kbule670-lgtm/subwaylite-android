@@ -1,8 +1,7 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">轻地铁</string>
-    <string name="shortcut_transfer">查换乘</string>
+    <string name="shortcut_transfer">查换乘路线</string>
     <string name="shortcut_map">线网地图</string>
-    <string name="shortcut_speed">实时测速</string>
-    <string name="widget_desc">轻地铁快捷入口与城市状态</string>
+    <string name="shortcut_timetable">时刻表</string>
+    <string name="widget_desc">轻地铁快捷入口</string>
 </resources>
