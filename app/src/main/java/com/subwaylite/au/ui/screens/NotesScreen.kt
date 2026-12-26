@@ -61,8 +61,7 @@ fun NotesScreen(prefs: PreferencesStore) {
                                         val share = Intent(Intent.ACTION_SEND).apply {
                                             type = "text/plain"
                                             putExtra(Intent.EXTRA_SUBJECT, note.title)
-                                            putExtra(Intent.EXTRA_TEXT, "${note.title}
-${note.content}")
+                                            putExtra(Intent.EXTRA_TEXT, "${note.title}\n${note.content}")
                                         }
                                         context.startActivity(Intent.createChooser(share, "分享备忘录"))
                                     }) {
