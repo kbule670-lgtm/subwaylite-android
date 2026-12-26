@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.webkit.GeolocationPermissions
@@ -27,13 +26,15 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
 import com.subwaylite.au.bridge.AndroidWebBridge
-import com.subwaylite.au.web.ZipAssetPathHandler
+import com.subwaylite.au.web.WebBundleExtractor
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
-    private lateinit var zipHandler: ZipAssetPathHandler
+    private var assetLoader: WebViewAssetLoader? = null
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var pendingGeoOrigin: String? = null
     private var pendingGeoCallback: GeolocationPermissions.Callback? = null
 
@@ -56,14 +57,15 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        WebView.setWebContentsDebuggingEnabled(true)
+
         val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
 
         rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(if (isNight) Color.BLACK else Color.parseColor("#F2F2F7"))
+            setBackgroundColor(if (isNight) Color.BLACK else Color.parseColor("#306FE0"))
         }
 
-        // Apply exact system bar + IME insets so status bar & nav bar never overlap iOS web chrome
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
@@ -72,13 +74,8 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        zipHandler = ZipAssetPathHandler(this)
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/web/", zipHandler)
-            .build()
-
         webView = WebView(this).apply {
-            setBackgroundColor(if (isNight) Color.BLACK else Color.parseColor("#F2F2F7"))
+            setBackgroundColor(if (isNight) Color.BLACK else Color.parseColor("#306FE0"))
             overScrollMode = WebView.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
@@ -117,7 +114,7 @@ class MainActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                    return assetLoader?.shouldInterceptRequest(request.url)
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -191,7 +188,22 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl("https://appassets.androidplatform.net/web/index.html")
+        // Extract authentic 26C84 web bundle once off the main thread, then mount via thread-safe InternalStoragePathHandler
+        ioExecutor.execute {
+            val webDir = WebBundleExtractor.ensureExtracted(applicationContext)
+            val loader = WebViewAssetLoader.Builder()
+                .addPathHandler(
+                    "/web/",
+                    WebViewAssetLoader.InternalStoragePathHandler(applicationContext, webDir)
+                )
+                .build()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    assetLoader = loader
+                    webView.loadUrl("https://appassets.androidplatform.net/web/index.html")
+                }
+            }
+        }
     }
 
     private fun applySystemBarTheme(dark: Boolean) {
@@ -214,7 +226,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        zipHandler.close()
+        ioExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }
